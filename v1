@@ -1,0 +1,589 @@
+"""
+flappy_q_learning.py （优化版 · 中文注释 · 无可视化）
+=====================================================
+
+用于 Flappy Bird 的表格型 Q-learning 智能体（环境：flappy-bird-gymnasium）。
+
+本版本相对原版的改动
+--------------------
+目标：让小鸟通过尽可能多的管道。在一个*正确*的表格设置里，能过多少管由三件事
+决定：(1) 离散状态能否很好地刻画“扇/不扇”这个决策；(2) 奖励是否正确；(3) 训练
+是否跑得够久、覆盖了足够多的状态。这里的奖励原本就设计得很稳，所以改动集中在
+(1) 和 (3)。（注意：1-step Q-learning 一旦收敛，得到的最优策略和 Q(lambda) 这类花哨
+变体是一样的，只是慢一点——所以“过更多管”的杠杆在状态表示与收敛，而不在更新规则。）
+
+  1. 重新平衡离散化（并加裁剪）。水平距离 `dx` 几乎不影响“扇/不扇”的决策，所以
+     它的分箱现在更粗（状态更少、收敛更快）。垂直偏移 `dy` 才是真正用来穿缝的量，
+     所以它的分箱略微更细（把精度花在关键处）。所有特征都会先被裁剪到合理范围，
+     这样“很远的管道”或“被甩出屏幕的小鸟”会塌缩进边界箱，而不是各自生出一堆只
+     出现一次的垃圾状态。净效果：一张更小、形状更好的表，在同样的回合预算内填得
+     更满、收敛更快。
+
+  2. 更长的默认训练 + 更长的探索衰减（NUM_EPISODES 与 EPS_DECAY_EPISODES 调大）。
+     回合越多 => 越接近收敛 => 过的管越多。
+
+  3. 保存“最好”的那一版策略（best-policy checkpointing）。训练过程中会定期用
+     *留出的*管道序列做一次贪心评估，并把“评估平均过管数最高”的那张 Q 表快照留
+     在内存里。训练结束时写盘的就是这张*最优*快照，而不是最后一张——后期训练的一
+     次抖动不会让你损失掉最好的策略。
+
+  4. 新增 `--mode eval`：一个快速的无渲染基准测试，报告平均 / 中位数 / p90 / 最大
+     过管数，让你可以*量化*收益，而不是靠肉眼盯着看。
+
+  5. 更稳健的贪心兜底。对于训练中从未见过的状态，策略不再无脑选“什么都不做”，而
+     是退回一个合理的启发式（小鸟位于缝隙中心下方时就扇翅膀），避免在罕见未见状
+     态里白白撞死。
+
+  6. 移除全部可视化。不再有实时渲染窗口，也不再画 matplotlib 训练曲线；训练是纯命
+     令行、无任何图形窗口的。`play`、`eval`、`calibrate` 也都在无渲染模式下运行。
+
+其余部分（off-policy 的 Q-learning 更新、奖励塑形、偏向“什么都不做”的探索、稳健的
+管道选择）保持不变。
+
+状态 / 管道选择 / 奖励（设计不变，简述）
+----------------------------------------
+状态是 (dx, dy, v)：到下一根管道的水平距离、小鸟相对缝隙中心的垂直偏移、垂直速度
+——三者各自分箱。下一根管道由 `select_pipe()` 选出：它丢弃“完全敞开”的默认占位槽，
+取仍在小鸟前方、距离最近的那根真实管道（绝不硬编码索引）。环境给出的信号是
++0.1 存活 / +1 过管 / -0.5 撞顶 / -1 死亡；这些被重塑成“死亡惩罚远大于存活奖励”，正
+是这一点让小鸟学会小心地飞。
+
+各模式（见 `--mode`）
+---------------------
+    calibrate : 跑一个启发式，逐帧打印三根管道三元组、当前选中的是哪一根，以及特征
+                取值范围、奖励取值、info 是否暴露 'score'。请先跑这个。
+    train     : 训练，全程记录并保存“最优”的贪心策略（无可视化）。
+    eval      : 对已保存策略做无渲染基准测试（平均/中位数/p90/最大过管数）。
+    play      : 加载已保存策略，逐回合贪心运行并打印每回合过了多少管（无渲染）。
+"""
+
+from __future__ import annotations
+
+import argparse
+import pickle
+from collections import defaultdict, deque
+
+import numpy as np
+import gymnasium as gym
+
+# 导入这个包会注册 "FlappyBird-v0" 这个环境 id。
+import flappy_bird_gymnasium  # noqa: F401
+
+
+# =============================================================================
+# 配置（可自由修改）
+# =============================================================================
+class Config:
+    # ---- 环境 --------------------------------------------------------------
+    ENV_ID = "FlappyBird-v0"
+    USE_LIDAR = False          # False -> 使用 12 维向量观测
+
+    # ---- 训练长度 ----------------------------------------------------------
+    # 由原来的 10000 调大。表格型 Q-learning 会一直变好，直到值估计收敛；回合越多
+    # => 过的管越多。20000~30000 会更好。训练本身已经是纯命令行、无渲染的。
+    NUM_EPISODES = 12_000
+    MAX_STEPS_PER_EP = 30_000  # 步数上限，避免“完美”策略无限循环
+
+    # ---- Q-learning --------------------------------------------------------
+    ALPHA = 0.1                # 学习率（环境接近确定性）
+    GAMMA = 0.99               # 折扣（取高值：我们在意长期存活）
+
+    # ---- 探索（epsilon-贪心）----------------------------------------------
+    EPS_START = 0.10
+    EPS_END = 0.0
+    EPS_DECAY_EPISODES = 8_000  # 由 6000 调大：多探索一会儿
+    # “扇翅膀”是更*稀有*的正确动作。探索时我们只以这个比例选“扇”，其余时候选“什么
+    # 都不做”。若五五开地随机，小鸟会一头撞上天花板、白白浪费探索。~0.10 也恰好接
+    # 近“仅仅维持高度”所需的自然扇翅频率。
+    FLAP_PROB_EXPLORE = 0.10
+
+    # ---- 奖励塑形 ----------------------------------------------------------
+    R_ALIVE = 1.0
+    R_PASS_PIPE = 15.0
+    R_TOP_PENALTY = -5.0       # 撞到天花板的轻微惩罚
+    R_DEAD = -1000.0
+
+    # ---- 状态离散化 --------------------------------------------------------
+    # 观测已归一化到约 [0,1]（v 约在 [-1,1]）。
+    #   dx : 比原来更*粗* —— 到管道的距离几乎不影响扇翅决策，少花点状态在它上面
+    #        （收敛更快）。
+    #   dy : 比原来更*细* —— 这是真正用来穿缝的量，把精度花在这里。
+    #   v  : 不变；速度是平滑的。0.10 也可以，而且更快。
+    BIN_DX = 0.10              # 原为 0.05
+    BIN_DY = 0.04              # 原为 0.05
+    BIN_V = 0.05
+
+    # ---- 贪心评估 / 最优策略存档 ------------------------------------------
+    EVAL_EVERY = 2_000         # 每 N 回合做一次快速贪心评估
+    EVAL_EPISODES = 30         # 每次训练内评估跑多少回合（保持小而快）
+    EVAL_MAX_STEPS = 2_000     # 训练内评估的步数上限（仅用于排名比较）
+
+    # ---- 指标 / 日志 -------------------------------------------------------
+    WINDOW = 50               # “平均过管数”滚动平均的窗口大小
+    LOG_EVERY = 50            # 每 N 回合打印一次指标
+
+    # ---- 持久化 ------------------------------------------------------------
+    SAVE_PATH = "q_table.pkl"  # 训练后保存的是“最优”贪心策略
+
+    # ---- 可复现性 ----------------------------------------------------------
+    SEED = 0
+
+
+# 过一根管道时环境会给出 +1 的奖励。仅在环境未暴露 info["score"] 时，用它作为过管
+# 检测的*后备*方案。
+PASS_REWARD_THRESHOLD = 0.9
+# 撞顶的奖励大约是 -0.5；任何这么负（但没致死）的奖励都当作“撞到天花板”。
+TOP_REWARD_THRESHOLD = -0.4
+
+# 观测布局：第 0..8 项是三组管道三元组 (x, gap_top, gap_bottom)，
+# 第 9 项 = player_y，第 10 项 = player_velocity，第 11 项 = rotation。
+PLAYER_Y_IDX = 9
+PLAYER_VEL_IDX = 10
+# “真实”管道的缝隙很窄（约 0.2）。尚未激活的占位槽会报告完全敞开的缝隙 [0.0, 1.0]
+# （宽度约 1.0）。这个阈值用来区分两者。
+GAP_DEFAULT_CUTOFF = 0.5
+# 水平位置在此值以上的管道仍然在小鸟前方。
+X_AHEAD_MIN = 0.0
+
+# 特征裁剪（分箱前应用）。超出这些范围的取值并不改变最优动作（在缝隙上方 0.6 的小
+# 鸟无论如何都得使劲扇），所以把它们塌缩进边界箱能让表更密、泛化更好。
+DX_CLIP = (0.0, 1.0)
+DY_CLIP = (-0.5, 0.5)
+V_CLIP = (-1.0, 1.0)
+
+NUM_ACTIONS = 2  # 0 = 什么都不做，1 = 扇翅膀
+
+
+# =============================================================================
+# 管道选择 + 状态提取
+# =============================================================================
+def _pipe_triples(obs):
+    """返回三个 (槽索引, x, gap_top, gap_bottom) 元组。"""
+    return [
+        (0, float(obs[0]), float(obs[1]), float(obs[2])),
+        (1, float(obs[3]), float(obs[4]), float(obs[5])),
+        (2, float(obs[6]), float(obs[7]), float(obs[8])),
+    ]
+
+
+def select_pipe(obs):
+    """选出仍在小鸟前方、距离最近的那根*真实*管道。
+
+    返回 (槽索引, x, gap_top, gap_bottom)。
+
+    策略：丢弃显示为“完全敞开默认缝隙”的槽（不是真实管道），优先取仍在小鸟前方的，
+    再取其中最近的（x 最小）。若没有槽满足条件，则平滑地退化处理。
+    """
+    triples = _pipe_triples(obs)
+    real = [t for t in triples if abs(t[3] - t[2]) < GAP_DEFAULT_CUTOFF]
+    ahead = [t for t in real if t[1] > X_AHEAD_MIN]
+    pool = ahead or real or triples
+    return min(pool, key=lambda t: t[1])  # x 最小 == 距离最近
+
+
+def extract_features(obs):
+    """从原始观测中取出我们关心的 3 个连续量。"""
+    _, x, gap_top, gap_bottom = select_pipe(obs)
+    dx = x
+    dy = float(obs[PLAYER_Y_IDX]) - (gap_top + gap_bottom) / 2.0
+    v = float(obs[PLAYER_VEL_IDX])
+    return dx, dy, v
+
+
+def _clip(x, lo, hi):
+    return lo if x < lo else hi if x > hi else x
+
+
+def discretize(obs, cfg):
+    """把一个原始观测映射为可哈希的离散状态元组（含裁剪）。"""
+    dx, dy, v = extract_features(obs)
+    dx = _clip(dx, DX_CLIP[0], DX_CLIP[1])
+    dy = _clip(dy, DY_CLIP[0], DY_CLIP[1])
+    v = _clip(v, V_CLIP[0], V_CLIP[1])
+    return (
+        int(np.floor(dx / cfg.BIN_DX)),
+        int(np.floor(dy / cfg.BIN_DY)),
+        int(np.floor(v / cfg.BIN_V)),
+    )
+
+
+# =============================================================================
+# 奖励 / 过管检测辅助
+# =============================================================================
+def read_score(info):
+    """从 info 返回环境的过管计分，若未提供则返回 None。"""
+    s = info.get("score") if isinstance(info, dict) else None
+    return None if s is None else int(s)
+
+
+def detect_pass(env_reward, cur_score, prev_score):
+    """这一步是否过了一根管道？优先用 score 字段；否则回退用奖励判断。"""
+    if cur_score is not None and prev_score is not None:
+        return cur_score > prev_score
+    return env_reward >= PASS_REWARD_THRESHOLD
+
+
+def shaped_reward(passed, terminated, hit_top, cfg):
+    """把环境信号转换成我们塑形后的奖励。"""
+    if terminated:
+        return cfg.R_DEAD
+    if passed:
+        return cfg.R_PASS_PIPE
+    if hit_top:
+        return cfg.R_TOP_PENALTY
+    return cfg.R_ALIVE
+
+
+# =============================================================================
+# Q 表辅助
+# =============================================================================
+def new_q_table():
+    """Q 表：状态元组 -> np.array([q_什么都不做, q_扇翅膀])。"""
+    return defaultdict(lambda: np.zeros(NUM_ACTIONS, dtype=float))
+
+
+def greedy_action(q, state):
+    """在不改动表的前提下取最优动作（q.get 不会插入新键）。
+
+    对于训练中从未见过的状态，我们不再默认选“什么都不做”：state[1] 是 dy 的分箱，
+    dy >= 0 表示小鸟位于缝隙中心*下方*（y 向下增大），因此扇翅膀上升是合理的兜底。
+    """
+    vals = q.get(state)
+    if vals is None:
+        return 1 if state[1] >= 0 else 0
+    return int(np.argmax(vals))
+
+
+def choose_action(q, state, eps, cfg, rng):
+    """epsilon-贪心动作，且探索偏向“什么都不做”。"""
+    if rng.random() < eps:
+        return 1 if rng.random() < cfg.FLAP_PROB_EXPLORE else 0
+    return greedy_action(q, state)
+
+
+def q_update(q, s, a, reward, ns, terminated, cfg):
+    """标准 Q-learning 更新。只有在真正终止时才截断自举项。"""
+    best_next = 0.0 if terminated else float(np.max(q[ns]))
+    td_target = reward + cfg.GAMMA * best_next
+    q[s][a] += cfg.ALPHA * (td_target - q[s][a])
+
+
+def epsilon_at(episode, cfg):
+    """epsilon 从 EPS_START 线性衰减到 EPS_END。"""
+    if episode >= cfg.EPS_DECAY_EPISODES:
+        return cfg.EPS_END
+    frac = episode / cfg.EPS_DECAY_EPISODES
+    return cfg.EPS_START + frac * (cfg.EPS_END - cfg.EPS_START)
+
+
+# =============================================================================
+# 持久化
+# =============================================================================
+def save_q(q, path):
+    # dict(defaultdict) 会丢掉那个（无法 pickle 的）lambda 工厂函数。
+    with open(path, "wb") as f:
+        pickle.dump(dict(q), f)
+
+
+def load_q(path):
+    with open(path, "rb") as f:
+        raw = pickle.load(f)
+    q = new_q_table()
+    q.update({k: np.asarray(v, dtype=float) for k, v in raw.items()})
+    return q
+
+
+def snapshot_q(q):
+    """对当前表做一次廉价的深拷贝（普通 dict + 全新数组）。"""
+    return {k: v.copy() for k, v in q.items()}
+
+
+# =============================================================================
+# 评估（快速、无渲染的基准测试 —— 也用于最优策略存档）
+# =============================================================================
+def evaluate(cfg, q, episodes, max_steps, seed_offset=100_000):
+    """跑 `episodes` 个*贪心*回合、不渲染，返回过管统计。
+
+    使用远在训练区间之外的种子，因此评估跑在*留出的*管道序列上（估计更公平；而且
+    由于种子在每次调用间固定，它也是比较各存档快照的稳定标尺）。
+    """
+    env = gym.make(cfg.ENV_ID, render_mode=None, use_lidar=cfg.USE_LIDAR)
+    counts = []
+    for i in range(episodes):
+        obs, info = env.reset(seed=cfg.SEED + seed_offset + i)
+        state = discretize(obs, cfg)
+        prev_score = read_score(info)
+        pipes, steps, done = 0, 0, False
+        while not done and steps < max_steps:
+            action = greedy_action(q, state)
+            obs, r, terminated, truncated, info = env.step(action)
+            cur_score = read_score(info)
+            if detect_pass(r, cur_score, prev_score):
+                pipes += 1
+            if cur_score is not None:
+                prev_score = cur_score
+            state = discretize(obs, cfg)
+            steps += 1
+            done = terminated or truncated
+        counts.append(pipes)
+    env.close()
+    arr = np.asarray(counts, dtype=float)
+    return {
+        "mean": float(arr.mean()),
+        "median": float(np.median(arr)),
+        "p90": float(np.percentile(arr, 90)),
+        "max": int(arr.max()),
+        "min": int(arr.min()),
+        "n": episodes,
+    }
+
+
+# =============================================================================
+# 训练
+# =============================================================================
+def train(cfg, q=None):
+    rng = np.random.default_rng(cfg.SEED)
+    env = gym.make(cfg.ENV_ID, render_mode=None, use_lidar=cfg.USE_LIDAR)
+
+    if q is None:
+        q = new_q_table()
+
+    recent_pipes = deque(maxlen=cfg.WINDOW)   # 用于滚动平均指标
+    best_avg = 0.0
+    best_single = 0
+
+    # 目前为止*最优*的贪心策略（按留出评估衡量）。训练结束时保存的就是这一版。
+    best_eval = -1.0
+    best_q = None
+
+    print(f"开始训练 {cfg.NUM_EPISODES} 回合"
+          f"（每 {cfg.EVAL_EVERY} 回合做一次贪心评估；无可视化）...\n")
+
+    for ep in range(1, cfg.NUM_EPISODES + 1):
+        eps = epsilon_at(ep, cfg)
+        obs, info = env.reset(seed=cfg.SEED + ep)
+        state = discretize(obs, cfg)
+        prev_score = read_score(info)
+        done, steps, ep_pipes = False, 0, 0
+
+        while not done:
+            action = choose_action(q, state, eps, cfg, rng)
+            next_obs, env_reward, terminated, truncated, info = env.step(action)
+            steps += 1
+
+            cur_score = read_score(info)
+            passed = detect_pass(env_reward, cur_score, prev_score)
+            hit_top = (not terminated) and (env_reward <= TOP_REWARD_THRESHOLD)
+            if passed:
+                ep_pipes += 1
+            if cur_score is not None:
+                prev_score = cur_score
+
+            reward = shaped_reward(passed, terminated, hit_top, cfg)
+            next_state = discretize(next_obs, cfg)
+            q_update(q, state, action, reward, next_state, terminated, cfg)
+            state = next_state
+
+            if terminated or truncated or steps >= cfg.MAX_STEPS_PER_EP:
+                done = True
+
+        # ---- 指标记录 -----------------------------------------------------
+        recent_pipes.append(ep_pipes)
+        rolling_avg = float(np.mean(recent_pipes))
+        best_avg = max(best_avg, rolling_avg)
+        best_single = max(best_single, ep_pipes)
+
+        if ep % cfg.LOG_EVERY == 0:
+            print(f"回合 {ep:>6} | eps {eps:5.3f} | "
+                  f"近{cfg.WINDOW}回合平均过管 {rolling_avg:7.2f} | "
+                  f"历史最佳平均 {best_avg:7.2f} | 单回合最佳 {best_single:4d} | "
+                  f"|Q|={len(q)}")
+
+        # ---- 定期贪心评估 + 留住最优快照 ---------------------------------
+        if ep % cfg.EVAL_EVERY == 0:
+            stats = evaluate(cfg, q, cfg.EVAL_EPISODES, cfg.EVAL_MAX_STEPS)
+            if stats["mean"] > best_eval:
+                best_eval = stats["mean"]
+                best_q = snapshot_q(q)
+            print(f"   [评估 @ 回合 {ep}] 贪心平均 {stats['mean']:6.1f} | "
+                  f"中位数 {stats['median']:4.0f} | p90 {stats['p90']:4.0f} | "
+                  f"最大 {stats['max']:4d}  (迄今最佳平均 {best_eval:.1f})")
+
+    env.close()
+
+    # ---- 最终评估：完全训练好的（eps=0）策略通常就是最好的 ---------------
+    final_stats = evaluate(cfg, q, cfg.EVAL_EPISODES, cfg.EVAL_MAX_STEPS)
+    if best_q is None or final_stats["mean"] >= best_eval:
+        best_eval = max(best_eval, final_stats["mean"])
+        best_q = snapshot_q(q)
+    print(f"\n最终贪心评估：平均 {final_stats['mean']:.1f} | "
+          f"保留的最优：平均 {best_eval:.1f}")
+
+    save_q(best_q, cfg.SAVE_PATH)
+    print(f"\n已保存*最优* Q 表（{len(best_q)} 个状态，评估平均 "
+          f"{best_eval:.1f} 根管道）到 {cfg.SAVE_PATH}")
+    return best_q
+
+
+# =============================================================================
+# Play（逐回合运行已保存策略，无渲染）
+# =============================================================================
+def play(cfg, path, episodes=5):
+    """加载已保存策略，逐回合贪心运行并打印每回合过了多少管（无渲染）。"""
+    q = load_q(path)
+    print(f"已从 {path} 载入 Q 表（{len(q)} 个状态）\n")
+    env = gym.make(cfg.ENV_ID, render_mode=None, use_lidar=cfg.USE_LIDAR)
+    counts = []
+    for i in range(1, episodes + 1):
+        obs, info = env.reset()  # 不指定种子：每回合看到不同的随机局面
+        state = discretize(obs, cfg)
+        prev_score = read_score(info)
+        pipes, steps, done = 0, 0, False
+        while not done and steps < cfg.MAX_STEPS_PER_EP:
+            action = greedy_action(q, state)
+            obs, r, terminated, truncated, info = env.step(action)
+            cur_score = read_score(info)
+            if detect_pass(r, cur_score, prev_score):
+                pipes += 1
+            if cur_score is not None:
+                prev_score = cur_score
+            state = discretize(obs, cfg)
+            steps += 1
+            done = terminated or truncated
+        counts.append(pipes)
+        print(f"第 {i} 回合：过管 {pipes} 根，步数 {steps}")
+    env.close()
+    if counts:
+        arr = np.asarray(counts, dtype=float)
+        print(f"\n{episodes} 回合汇总：平均 {arr.mean():.1f} | "
+              f"最大 {int(arr.max())} | 最小 {int(arr.min())}")
+
+
+# =============================================================================
+# Eval（对已保存策略做无渲染基准测试）
+# =============================================================================
+def eval_mode(cfg, path, episodes=200):
+    q = load_q(path)
+    print(f"已从 {path} 载入 Q 表（{len(q)} 个状态）")
+    stats = evaluate(cfg, q, episodes, cfg.MAX_STEPS_PER_EP)
+    print(f"\n贪心评估共 {episodes} 回合"
+          f"（步数上限 {cfg.MAX_STEPS_PER_EP}）：")
+    print(f"  平均   {stats['mean']:8.2f} 根管道")
+    print(f"  中位数 {stats['median']:8.0f} 根管道")
+    print(f"  p90    {stats['p90']:8.0f} 根管道")
+    print(f"  最大   {stats['max']:8d} 根管道")
+    print(f"  最小   {stats['min']:8d} 根管道")
+    if stats["max"] * 60 >= cfg.MAX_STEPS_PER_EP:  # 粗略估计“每根管约需多少帧”
+        print("  （注意：可能有回合撞到了步数上限；调大 MAX_STEPS_PER_EP "
+              "才能测出更高的成绩。）")
+
+
+# =============================================================================
+# Calibrate（训练前先核对管道选择 / 数值尺度 / 奖励）
+# =============================================================================
+def calibrate(cfg, n_steps=3000, print_frames=50):
+    """跑一个简单的“朝缝隙飞”启发式，并报告智能体实际看到了什么。
+
+    对前 `print_frames` 步逐帧打印三根管道三元组、以及 `select_pipe` 选中了哪一根，
+    这样你可以确认所选的那根确实是小鸟正前方那根管道（并且在过管之后立刻切换到下
+    一根）。同时报告特征取值范围、奖励取值、以及 info 是否暴露 'score' 字段。
+    """
+    env = gym.make(cfg.ENV_ID, render_mode=None, use_lidar=cfg.USE_LIDAR)
+    obs, info = env.reset(seed=cfg.SEED)
+
+    print(f"观测形状：{np.asarray(obs).shape}")
+    print(f"首个观测：{np.round(np.asarray(obs), 3)}")
+    print(f"reset info 的键：{list(info.keys()) if isinstance(info, dict) else info}\n")
+
+    dxs, dys, vs, rewards = [], [], [], set()
+    score_seen = read_score(info) is not None
+    printed = 0
+
+    print("逐帧轨迹（启发式：低于所选缝隙中心时就扇翅膀）：")
+    for step in range(n_steps):
+        dx, dy, v = extract_features(obs)
+        action = 1 if dy > 0.0 else 0  # 小鸟低于缝隙中心（y 向下增大）-> 上升
+
+        next_obs, r, terminated, truncated, info = env.step(action)
+        if read_score(info) is not None:
+            score_seen = True
+
+        if printed < print_frames:
+            idx, x, top, bot = select_pipe(obs)
+            xs = [round(float(obs[0]), 2), round(float(obs[3]), 2), round(float(obs[6]), 2)]
+            centers = [round((float(obs[1]) + float(obs[2])) / 2, 2),
+                       round((float(obs[4]) + float(obs[5])) / 2, 2),
+                       round((float(obs[7]) + float(obs[8])) / 2, 2)]
+            print(f"帧{step:>3} x={xs} 中心={centers} -> 选中 槽{idx} "
+                  f"(x={x:.2f}, 中心={(top + bot) / 2:.2f}) | "
+                  f"player_y={float(obs[9]):.2f} dy={dy:+.2f} r={r:+.2f} 终止={terminated}")
+            printed += 1
+
+        dxs.append(dx); dys.append(dy); vs.append(v)
+        rewards.add(round(float(r), 3))
+        obs = next_obs
+        if terminated or truncated:
+            obs, info = env.reset()
+    env.close()
+
+    def stats(name, arr, bin_size):
+        arr = np.asarray(arr)
+        n_bins = int(np.floor(arr.max() / bin_size) - np.floor(arr.min() / bin_size)) + 1
+        print(f"{name:>3}: 最小 {arr.min():8.3f}  最大 {arr.max():8.3f}  "
+              f"平均 {arr.mean():8.3f}  -> 约 {n_bins} 个箱（bin_size={bin_size}）")
+
+    print("\n启发式游玩期间的特征范围：")
+    stats("dx", dxs, cfg.BIN_DX)
+    stats("dy", dys, cfg.BIN_DY)
+    stats("v",  vs,  cfg.BIN_V)
+    print(f"\n出现过的不同奖励值：{sorted(rewards)}")
+    print(f"环境是否暴露 info['score']：{score_seen}  "
+          f"({'用 score 计过管数' if score_seen else '用 奖励>=%.1f 的后备方案' % PASS_REWARD_THRESHOLD})")
+    print("\n上面轨迹里要重点核对的：")
+    print("  * 选中槽的中心应当对应小鸟正前方那根管道，并在过管后立刻切到下一根。")
+    print("    >>> 如果它曾选中一根小鸟*已经*过掉的管道，请告诉我，并调整")
+    print("        X_AHEAD_MIN（该观测里 x<=0 未必代表在小鸟身后）。")
+    print("  * dy 随时间应当在 0 附近上下摆动（不应一直全正/全负地卡住）。")
+    print("  * 按当前 CLIP 范围：dx 在 [0,1]、dy 在 [-0.5,0.5]、v 在 [-1,1]。若你的")
+    print("    观测数值尺度差别很大（例如是原始像素），请相应调大 CLIP 范围和")
+    print("    BIN_* 分箱大小。")
+
+
+# =============================================================================
+# 命令行入口
+# =============================================================================
+def main():
+    parser = argparse.ArgumentParser(description="Flappy Bird 的表格型 Q-learning")
+    parser.add_argument("--mode", choices=["train", "play", "eval", "calibrate"],
+                        default="train")
+    parser.add_argument("--episodes", type=int, default=None,
+                        help="覆盖 NUM_EPISODES（train）/ 回合数（play/eval）")
+    parser.add_argument("--load", default=None,
+                        help="已保存 Q 表的路径（play/eval；或用于继续训练）")
+    args = parser.parse_args()
+
+    cfg = Config()
+
+    if args.mode == "calibrate":
+        calibrate(cfg)
+        return
+
+    if args.mode == "play":
+        path = args.load or cfg.SAVE_PATH
+        play(cfg, path, episodes=args.episodes or 5)
+        return
+
+    if args.mode == "eval":
+        path = args.load or cfg.SAVE_PATH
+        eval_mode(cfg, path, episodes=args.episodes or 200)
+        return
+
+    # mode == "train"
+    if args.episodes is not None:
+        cfg.NUM_EPISODES = args.episodes
+    start_q = load_q(args.load) if args.load else None
+    train(cfg, q=start_q)
+
+
+if __name__ == "__main__":
+    main()
